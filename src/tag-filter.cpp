@@ -126,6 +126,7 @@ class Filter {
         u64 value = 0; // rules listing this value
     };
     std::unordered_map<std::string, masks> m_strings;
+    std::vector<bool> m_lengths; // the lengths of the strings in m_strings
     u64 m_any_value = 0;   // rules matching any value
     u64 m_type_masks[3] = {0, 0, 0};
     unsigned m_count = 0;
@@ -159,7 +160,7 @@ public:
         }
 
         const auto eq = rest.find('=');
-        m_strings[rest.substr(0, eq)].key |= bit;
+        add_string(rest.substr(0, eq)).key |= bit;
         if (eq == std::string::npos) {
             m_any_value |= bit;
             return;
@@ -168,12 +169,20 @@ public:
         std::size_t pos = 0;
         while (true) {
             const auto comma = values.find(',', pos);
-            m_strings[values.substr(pos, comma - pos)].value |= bit;
+            add_string(values.substr(pos, comma - pos)).value |= bit;
             if (comma == std::string::npos) {
                 break;
             }
             pos = comma + 1;
         }
+    }
+
+    masks& add_string(const std::string& str) {
+        if (m_lengths.size() <= str.size()) {
+            m_lengths.resize(str.size() + 1, false);
+        }
+        m_lengths[str.size()] = true;
+        return m_strings[str];
     }
 
     u64 type_mask(unsigned type) const noexcept {
@@ -187,6 +196,11 @@ public:
         values.assign(strings.size(), m_any_value);
         std::string tmp;
         for (std::size_t i = 0; i < strings.size(); ++i) {
+            // Most strings can be ruled out by their length alone.
+            const auto size = strings[i].size();
+            if (size >= m_lengths.size() || !m_lengths[size]) {
+                continue;
+            }
             tmp.assign(strings[i]);
             const auto it = m_strings.find(tmp);
             if (it != m_strings.end()) {
@@ -714,27 +728,38 @@ public:
                 const auto way = sv(g.get_view());
                 protozero::pbf_reader r{way.data(), way.size()};
                 i64 id = 0;
-                protozero::iterator_range<protozero::pbf_reader::const_uint32_iterator> keys;
-                protozero::iterator_range<protozero::pbf_reader::const_uint32_iterator> vals;
-                protozero::iterator_range<protozero::pbf_reader::const_sint64_iterator> refs;
+                Varints keys;
+                Varints vals;
+                Varints refs;
                 while (r.next()) {
                     switch (r.tag()) {
                         case 1: id = r.get_int64(); break;
-                        case 2: keys = r.get_packed_uint32(); break;
-                        case 3: vals = r.get_packed_uint32(); break;
-                        case 8: refs = r.get_packed_sint64(); break;
+                        case 2: keys = Varints{sv(r.get_view())}; break;
+                        case 3: vals = Varints{sv(r.get_view())}; break;
+                        case 8: refs = Varints{sv(r.get_view())}; break;
                         default: r.skip();
                     }
                 }
-                const bool match = matches(keys, vals, km, vm, type_mask);
+                bool match = false;
+                while (!keys.done() && !vals.done()) {
+                    const auto k = keys.next();
+                    const auto v = vals.next();
+                    if (k >= km.size() || v >= vm.size()) {
+                        throw std::runtime_error{"string index out of range"};
+                    }
+                    if (km[k] & vm[v] & type_mask) {
+                        match = true;
+                        break;
+                    }
+                }
                 if (match) {
                     m_way_matched.set(id);
                     ++count;
                 }
                 if (match || m_way_ref.get(id)) {
                     i64 ref = 0;
-                    for (const auto delta : refs) {
-                        ref += delta;
+                    while (!refs.done()) {
+                        ref += refs.next_sint();
                         m_node_ref.set(ref);
                     }
                 }
