@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -207,7 +208,6 @@ struct BlobRef {
 
 class InputFile {
     int m_fd = -1;
-    const char* m_data = nullptr;
     std::size_t m_size = 0;
 
 public:
@@ -222,11 +222,7 @@ public:
         struct stat st{};
         ::fstat(m_fd, &st);
         m_size = static_cast<std::size_t>(st.st_size);
-        void* p = ::mmap(nullptr, m_size, PROT_READ, MAP_SHARED, m_fd, 0);
-        if (p == MAP_FAILED) {
-            throw std::runtime_error{"can't map " + path};
-        }
-        m_data = static_cast<const char*>(p);
+        ::posix_fadvise(m_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
         // Read the blob headers with pread: faulting them in through the
         // mapping, one page per block, is far slower.
@@ -276,16 +272,38 @@ public:
     InputFile& operator=(const InputFile&) = delete;
 
     ~InputFile() {
-        ::munmap(const_cast<char*>(m_data), m_size);
         ::close(m_fd);
     }
 
-    std::string_view blob(std::size_t i) const noexcept {
-        return {m_data + blobs[i].data, blobs[i].data_size};
+    // Read size bytes at offset into buffer.
+    std::string_view read(std::size_t offset, std::size_t size, std::string& buffer) const {
+        buffer.resize(size);
+        std::size_t done = 0;
+        while (done < size) {
+            const auto n = ::pread(m_fd, buffer.data() + done, size - done, static_cast<off_t>(offset + done));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                throw std::runtime_error{"read failed"};
+            }
+            done += static_cast<std::size_t>(n);
+        }
+        return buffer;
     }
 
-    std::string_view whole_blob(std::size_t i) const noexcept {
-        return {m_data + blobs[i].start, blobs[i].data + blobs[i].data_size - blobs[i].start};
+    // The Blob message of blob i, read into buffer. Reading with pread
+    // rather than through a mapping: with a file larger than the page
+    // cache, evicting mapped pages makes every thread flush its TLB.
+    std::string_view blob(std::size_t i, std::string& buffer) const {
+        return read(blobs[i].data, blobs[i].data_size, buffer);
+    }
+
+    // Blob i with its header, as it is in the file.
+    std::string whole_blob(std::size_t i) const {
+        std::string buffer;
+        read(blobs[i].start, blobs[i].data + blobs[i].data_size - blobs[i].start, buffer);
+        return buffer;
     }
 };
 
@@ -293,6 +311,7 @@ public:
 struct Worker {
     libdeflate_decompressor* decompressor = libdeflate_alloc_decompressor();
     libdeflate_compressor* compressor = nullptr;
+    std::string raw;
     std::string block;
     Worker() = default;
     Worker(const Worker&) = delete;
@@ -382,7 +401,7 @@ int group_type(std::string_view group) {
 }
 
 bool is_sorted_header(const InputFile& in, Worker& w) {
-    decompress(in.blob(0), w);
+    decompress(in.blob(0, w.raw), w);
     protozero::pbf_reader r{w.block};
     while (r.next()) {
         if (r.tag() == 5 && sv(r.get_view()) == "Sort.Type_then_ID") {
@@ -505,6 +524,19 @@ class TagsFilter {
     std::size_t m_way_start;      // first way block
     std::size_t m_relation_start; // first relation block
 
+    bool m_ways_written = false; // by ways_pass(), to the ways file
+
+    // Chunks of up to 32 input blocks in [begin, end), each packed into
+    // full output blocks by one task.
+    static std::vector<std::pair<std::size_t, std::size_t>> make_chunks(std::size_t begin, std::size_t end) {
+        constexpr std::size_t chunk_size = 32;
+        std::vector<std::pair<std::size_t, std::size_t>> chunks;
+        for (std::size_t b = begin; b < end; b += chunk_size) {
+            chunks.emplace_back(b, std::min(b + chunk_size, end));
+        }
+        return chunks;
+    }
+
     IdSet m_node_ref{1ULL << 35U};
     IdSet m_way_matched{1ULL << 32U};
     IdSet m_way_ref{1ULL << 32U};
@@ -528,7 +560,7 @@ class TagsFilter {
         Block block;
         while (lo < hi) {
             const auto mid = lo + (hi - lo) / 2;
-            decompress(m_in.blob(mid), w);
+            decompress(m_in.blob(mid, w.raw), w);
             block.parse(w.block);
             const int t = block.groups.empty() ? 3 : group_type(block.groups.front());
             if (t >= type) {
@@ -595,7 +627,7 @@ public:
         const u64 type_mask = m_filter.type_mask(t_relation);
         parallel_for(m_relation_start, m_in.blobs.size(), m_threads, [&](std::size_t i, Worker& w) {
             Block block;
-            decompress(m_in.blob(i), w);
+            decompress(m_in.blob(i, w.raw), w);
             block.parse(w.block);
             std::vector<u64> km;
             std::vector<u64> vm;
@@ -653,7 +685,7 @@ public:
         log("relations: %s relations in matching relations; adding their members", std::to_string(children));
         parallel_for(m_relation_start, m_in.blobs.size(), m_threads, [&](std::size_t i, Worker& w) {
             Block block;
-            decompress(m_in.blob(i), w);
+            decompress(m_in.blob(i, w.raw), w);
             block.parse(w.block);
             for (const auto group : block.groups) {
                 protozero::pbf_reader g{group.data(), group.size()};
@@ -668,54 +700,100 @@ public:
         });
     }
 
-    // Matching ways, and the nodes of matching and referenced ways.
-    void ways_pass() {
-        log("ways: matching, and nodes of the ways to write");
+    // Mark the block's matching ways, and the nodes of its matching and
+    // referenced ways. Returns the number of matching ways.
+    std::size_t match_ways(const Block& block) {
         const u64 type_mask = m_filter.type_mask(t_way);
-        const std::size_t end = m_in.sorted ? m_relation_start : m_in.blobs.size();
-        std::atomic<std::size_t> count{0};
-        parallel_for(m_way_start, end, m_threads, [&](std::size_t i, Worker& w) {
-            Block block;
-            decompress(m_in.blob(i), w);
-            block.parse(w.block);
-            std::vector<u64> km;
-            std::vector<u64> vm;
-            m_filter.classify(block.strings, km, vm);
-            std::size_t my_count = 0;
-            for (const auto group : block.groups) {
-                protozero::pbf_reader g{group.data(), group.size()};
-                while (g.next(3)) {
-                    const auto way = sv(g.get_view());
-                    protozero::pbf_reader r{way.data(), way.size()};
-                    i64 id = 0;
-                    protozero::iterator_range<protozero::pbf_reader::const_uint32_iterator> keys;
-                    protozero::iterator_range<protozero::pbf_reader::const_uint32_iterator> vals;
-                    protozero::iterator_range<protozero::pbf_reader::const_sint64_iterator> refs;
-                    while (r.next()) {
-                        switch (r.tag()) {
-                            case 1: id = r.get_int64(); break;
-                            case 2: keys = r.get_packed_uint32(); break;
-                            case 3: vals = r.get_packed_uint32(); break;
-                            case 8: refs = r.get_packed_sint64(); break;
-                            default: r.skip();
-                        }
+        std::vector<u64> km;
+        std::vector<u64> vm;
+        m_filter.classify(block.strings, km, vm);
+        std::size_t count = 0;
+        for (const auto group : block.groups) {
+            protozero::pbf_reader g{group.data(), group.size()};
+            while (g.next(3)) {
+                const auto way = sv(g.get_view());
+                protozero::pbf_reader r{way.data(), way.size()};
+                i64 id = 0;
+                protozero::iterator_range<protozero::pbf_reader::const_uint32_iterator> keys;
+                protozero::iterator_range<protozero::pbf_reader::const_uint32_iterator> vals;
+                protozero::iterator_range<protozero::pbf_reader::const_sint64_iterator> refs;
+                while (r.next()) {
+                    switch (r.tag()) {
+                        case 1: id = r.get_int64(); break;
+                        case 2: keys = r.get_packed_uint32(); break;
+                        case 3: vals = r.get_packed_uint32(); break;
+                        case 8: refs = r.get_packed_sint64(); break;
+                        default: r.skip();
                     }
-                    const bool match = matches(keys, vals, km, vm, type_mask);
-                    if (match) {
-                        m_way_matched.set(id);
-                        ++my_count;
-                    }
-                    if (match || m_way_ref.get(id)) {
-                        i64 ref = 0;
-                        for (const auto delta : refs) {
-                            ref += delta;
-                            m_node_ref.set(ref);
-                        }
+                }
+                const bool match = matches(keys, vals, km, vm, type_mask);
+                if (match) {
+                    m_way_matched.set(id);
+                    ++count;
+                }
+                if (match || m_way_ref.get(id)) {
+                    i64 ref = 0;
+                    for (const auto delta : refs) {
+                        ref += delta;
+                        m_node_ref.set(ref);
                     }
                 }
             }
-            count += my_count;
+        }
+        return count;
+    }
+
+    // Matching ways, and the nodes of matching and referenced ways. For a
+    // sorted file, the ways to write are known once their block is read, so
+    // they are written here, to ways_path, and the write pass copies them
+    // between the nodes and relations instead of reading the way blocks
+    // again.
+    void ways_pass(const std::string& ways_path, int level) {
+        std::atomic<std::size_t> count{0};
+        if (!m_in.sorted) {
+            log("ways: matching, and nodes of the ways to write");
+            parallel_for(m_way_start, m_in.blobs.size(), m_threads, [&](std::size_t i, Worker& w) {
+                Block block;
+                decompress(m_in.blob(i, w.raw), w);
+                block.parse(w.block);
+                count += match_ways(block);
+            });
+            log("ways: %s match", std::to_string(count.load()));
+            return;
+        }
+
+        log("ways: matching, nodes of the ways to write, and writing them to %s", ways_path);
+        FILE* out = std::fopen(ways_path.c_str(), "wb");
+        if (!out) {
+            throw std::runtime_error{"can't open " + ways_path + " for writing"};
+        }
+        std::vector<char> outbuf(8U << 20U);
+        std::setvbuf(out, outbuf.data(), _IOFBF, outbuf.size());
+        const auto chunks = make_chunks(m_way_start, m_relation_start);
+        ordered_parallel(0, chunks.size(), m_threads, [&](std::size_t c, Worker& w) -> std::string {
+            std::string result;
+            OutBlock ob;
+            StringMap smap;
+            Block block;
+            for (std::size_t i = chunks[c].first; i < chunks[c].second; ++i) {
+                decompress(m_in.blob(i, w.raw), w);
+                block.parse(w.block);
+                if (block.groups.empty()) {
+                    continue;
+                }
+                count += match_ways(block);
+                smap.start(block.strings);
+                add_ways_or_relations(block, ob, smap, result, w, level);
+            }
+            flush(ob, result, w, level);
+            return result;
+        }, [&](const std::string& blobs) {
+            std::fwrite(blobs.data(), 1, blobs.size(), out);
         });
+        if (std::fclose(out) != 0) {
+            throw std::runtime_error{"write failed"};
+        }
+        m_ways_written = true;
         log("ways: %s match", std::to_string(count.load()));
     }
 
@@ -1119,7 +1197,7 @@ public:
         StringMap smap;
         Block block;
         for (std::size_t i = begin; i < end; ++i) {
-            decompress(m_in.blob(i), w);
+            decompress(m_in.blob(i, w.raw), w);
             block.parse(w.block);
             if (block.groups.empty()) {
                 continue;
@@ -1169,7 +1247,8 @@ public:
         return out;
     }
 
-    void write_pass(const std::string& path, int level) {
+    void write_pass(const std::string& path, const std::string& ways_path, int level) {
+        std::size_t ways_after = 0; // the number of chunks before the ways
         log("writing %s", path);
         FILE* out = std::fopen(path.c_str(), "wb");
         if (!out) {
@@ -1180,32 +1259,50 @@ public:
         const auto header = m_in.whole_blob(0);
         std::fwrite(header.data(), 1, header.size(), out);
 
-        // Chunks of up to 32 input blocks, not across the node, way and
-        // relation sections, so each gets packed into full output blocks.
-        constexpr std::size_t chunk_size = 32;
         std::vector<std::pair<std::size_t, std::size_t>> chunks;
-        const std::size_t end = m_in.blobs.size();
-        std::vector<std::size_t> bounds{1};
-        if (m_in.sorted) {
-            bounds.push_back(m_way_start);
-            bounds.push_back(m_relation_start);
-        }
-        bounds.push_back(end);
-        for (std::size_t s = 0; s + 1 < bounds.size(); ++s) {
-            for (std::size_t b = bounds[s]; b < bounds[s + 1]; b += chunk_size) {
-                chunks.emplace_back(b, std::min(b + chunk_size, bounds[s + 1]));
-            }
+        if (m_ways_written) {
+            chunks = make_chunks(1, m_way_start);
+            const auto relation_chunks = make_chunks(m_relation_start, m_in.blobs.size());
+            ways_after = chunks.size();
+            chunks.insert(chunks.end(), relation_chunks.begin(), relation_chunks.end());
+        } else if (m_in.sorted) {
+            chunks = make_chunks(1, m_way_start);
+            for (const auto& c : make_chunks(m_way_start, m_relation_start)) { chunks.push_back(c); }
+            for (const auto& c : make_chunks(m_relation_start, m_in.blobs.size())) { chunks.push_back(c); }
+        } else {
+            chunks = make_chunks(1, m_in.blobs.size());
         }
 
         std::size_t bytes = header.size();
+        std::size_t consumed = 0;
+        const auto copy_ways = [&]() {
+            FILE* ways = std::fopen(ways_path.c_str(), "rb");
+            if (!ways) {
+                throw std::runtime_error{"can't open " + ways_path};
+            }
+            std::vector<char> buffer(8U << 20U);
+            std::size_t n = 0;
+            while ((n = std::fread(buffer.data(), 1, buffer.size(), ways)) > 0) {
+                std::fwrite(buffer.data(), 1, n, out);
+                bytes += n;
+            }
+            std::fclose(ways);
+            std::remove(ways_path.c_str());
+        };
         ordered_parallel(0, chunks.size(), m_threads, [&](std::size_t c, Worker& w) -> std::string {
             return filter_chunk(chunks[c].first, chunks[c].second, w, level);
         }, [&](const std::string& blobs) {
+            if (m_ways_written && consumed++ == ways_after) {
+                copy_ways();
+            }
             if (!blobs.empty()) {
                 std::fwrite(blobs.data(), 1, blobs.size(), out);
                 bytes += blobs.size();
             }
         });
+        if (m_ways_written && consumed <= ways_after) {
+            copy_ways(); // there were no relation blocks
+        }
         if (std::fclose(out) != 0) {
             throw std::runtime_error{"write failed"};
         }
@@ -1262,8 +1359,9 @@ int main(int argc, char* argv[]) {
 
         TagsFilter tf{in, filter, threads};
         tf.relations_pass();
-        tf.ways_pass();
-        tf.write_pass(output, level);
+        const std::string ways_path = output + ".ways.tmp";
+        tf.ways_pass(ways_path, level);
+        tf.write_pass(output, ways_path, level);
         log("done");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "tag-filter: %s\n", e.what());
