@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq cmake ninja-build libprotozero-dev libdeflate-dev osmium-tool time
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_FLAGS=-Werror
+          cmake --build build
+      - name: Download test file
+        run: curl -fsSL -o nova-scotia.osm.pbf https://public.hikeratlas.com/pbfs/raw/nova-scotia.osm.pbf
+      - name: Compare with osmium tags-filter (chat-maps filter)
+        run: |
+          test/compare.sh build/tag-filter nova-scotia.osm.pbf \
+            nwr/boundary=administrative,national_park,protected_area,place nwr/place \
+            wr/leisure=park,nature_reserve wr/landuse=winter_sports wr/tourism=camp_site wr/amenity=university
+      - name: Compare with osmium tags-filter (other filters)
+        run: |
+          test/compare.sh build/tag-filter nova-scotia.osm.pbf n/amenity=cafe,restaurant w/highway=motorway r/type=route
+          test/compare.sh build/tag-filter nova-scotia.osm.pbf natural=water
