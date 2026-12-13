@@ -996,19 +996,22 @@ public:
 
         bool done() const noexcept { return p == e; }
 
-        uint64_t next() {
-            if (p == e) {
-                throw std::runtime_error{"dense node columns of unexpected length"};
-            }
-            const auto b = static_cast<uint8_t>(*p);
-            if ((b & 0x80U) == 0) {
-                ++p;
-                return b;
+        // The one-byte case inline; everything else out of line.
+        __attribute__((always_inline)) uint64_t next() {
+            if (p != e) {
+                const auto b = static_cast<uint8_t>(*p);
+                if ((b & 0x80U) == 0) {
+                    ++p;
+                    return b;
+                }
             }
             return next_long();
         }
 
-        uint64_t next_long() {
+        __attribute__((noinline)) uint64_t next_long() {
+            if (p == e) {
+                throw std::runtime_error{"dense node columns of unexpected length"};
+            }
             uint64_t v = 0;
             unsigned shift = 0;
             while (p != e && shift < 64) {
@@ -1022,7 +1025,7 @@ public:
             throw std::runtime_error{"bad varint"};
         }
 
-        i64 next_sint() {
+        __attribute__((always_inline)) i64 next_sint() {
             const auto v = next();
             return static_cast<i64>(v >> 1U) ^ -static_cast<i64>(v & 1U);
         }
