@@ -961,7 +961,51 @@ public:
         }
     }
 
-    // Add the nodes of a node block that are to be written.
+    // A cursor over a packed varint field.
+    struct Varints {
+        const char* p = nullptr;
+        const char* e = nullptr;
+
+        Varints() = default;
+        explicit Varints(std::string_view v) noexcept : p(v.data()), e(v.data() + v.size()) {}
+
+        bool done() const noexcept { return p == e; }
+
+        uint64_t next() {
+            if (p == e) {
+                throw std::runtime_error{"dense node columns of unexpected length"};
+            }
+            const auto b = static_cast<uint8_t>(*p);
+            if ((b & 0x80U) == 0) {
+                ++p;
+                return b;
+            }
+            return next_long();
+        }
+
+        uint64_t next_long() {
+            uint64_t v = 0;
+            unsigned shift = 0;
+            while (p != e && shift < 64) {
+                const auto b = static_cast<uint8_t>(*p++);
+                v |= static_cast<uint64_t>(b & 0x7FU) << shift;
+                if ((b & 0x80U) == 0) {
+                    return v;
+                }
+                shift += 7;
+            }
+            throw std::runtime_error{"bad varint"};
+        }
+
+        i64 next_sint() {
+            const auto v = next();
+            return static_cast<i64>(v >> 1U) ^ -static_cast<i64>(v & 1U);
+        }
+    };
+
+    // Add the nodes of a node block that are to be written. All columns
+    // are walked together, one node at a time, so each value is decoded
+    // once and nothing is buffered.
     void add_nodes(const Block& block, OutBlock& out, StringMap& smap, std::string& result, Worker& w, int level) {
         std::vector<u64> km;
         std::vector<u64> vm;
@@ -978,134 +1022,131 @@ public:
             }
             const auto dense_view = sv(g.get_view());
             protozero::pbf_reader d{dense_view.data(), dense_view.size()};
-            protozero::iterator_range<protozero::pbf_reader::const_sint64_iterator> ids;
-            protozero::iterator_range<protozero::pbf_reader::const_sint64_iterator> lats;
-            protozero::iterator_range<protozero::pbf_reader::const_sint64_iterator> lons;
-            protozero::iterator_range<protozero::pbf_reader::const_int32_iterator> keys_vals;
+            Varints ids;
+            Varints lats;
+            Varints lons;
+            Varints kvs;
             std::string_view info_view;
             bool has_kv = false;
             while (d.next()) {
                 switch (d.tag()) {
-                    case 1: ids = d.get_packed_sint64(); break;
+                    case 1: ids = Varints{sv(d.get_view())}; break;
                     case 5: info_view = sv(d.get_view()); break;
-                    case 8: lats = d.get_packed_sint64(); break;
-                    case 9: lons = d.get_packed_sint64(); break;
-                    case 10: keys_vals = d.get_packed_int32(); has_kv = true; break;
+                    case 8: lats = Varints{sv(d.get_view())}; break;
+                    case 9: lons = Varints{sv(d.get_view())}; break;
+                    case 10: kvs = Varints{sv(d.get_view())}; has_kv = true; break;
                     default: d.skip();
                 }
             }
 
-            // Which nodes to keep: referenced, or with matching tags.
-            std::vector<i64> id_values;
-            std::vector<char> keep;
-            {
-                i64 id = 0;
-                for (const auto delta : ids) {
-                    id += delta;
-                    id_values.push_back(id);
-                    keep.push_back(m_node_ref.get(id) ? 1 : 0);
-                }
-            }
-            const std::size_t n = id_values.size();
-            std::vector<uint32_t> kv_values;
-            std::vector<std::size_t> kv_start(n + 1, 0);
-            if (has_kv) {
-                std::size_t node = 0;
-                auto it = keys_vals.begin();
-                while (node < n && it != keys_vals.end()) {
-                    const auto k = static_cast<uint32_t>(*it++);
-                    if (k == 0) {
-                        kv_start[++node] = kv_values.size();
-                        continue;
-                    }
-                    if (it == keys_vals.end()) {
-                        throw std::runtime_error{"bad keys_vals"};
-                    }
-                    const auto v = static_cast<uint32_t>(*it++);
-                    if (k >= km.size() || v >= vm.size()) {
-                        throw std::runtime_error{"string index out of range"};
-                    }
-                    if (!keep[node] && (km[k] & vm[v] & type_mask)) {
-                        keep[node] = 1;
-                    }
-                    kv_values.push_back(k);
-                    kv_values.push_back(v);
-                }
-                for (++node; node <= n; ++node) {
-                    kv_start[node] = kv_values.size();
-                }
-            }
-            if (std::find(keep.begin(), keep.end(), 1) == keep.end()) {
-                continue;
-            }
-
-            // The other columns, decoded in full.
-            std::vector<i64> lat_values;
-            std::vector<i64> lon_values;
-            {
-                i64 v = 0;
-                for (const auto delta : lats) { v += delta; lat_values.push_back(v); }
-                v = 0;
-                for (const auto delta : lons) { v += delta; lon_values.push_back(v); }
-            }
-            std::vector<int32_t> versions;
-            std::vector<i64> timestamps;
-            std::vector<i64> changesets;
-            std::vector<int32_t> uids;
-            std::vector<int32_t> user_sids;
-            std::vector<char> visibles;
             const bool has_info = !info_view.empty();
             bool has_visible = false;
+            Varints versions;
+            Varints timestamps;
+            Varints changesets;
+            Varints uids;
+            Varints user_sids;
+            Varints visibles;
             if (has_info) {
+                bool seen[6] = {};
                 protozero::pbf_reader info{info_view.data(), info_view.size()};
                 while (info.next()) {
-                    switch (info.tag()) {
-                        case 1: for (const auto v : info.get_packed_int32()) { versions.push_back(v); } break;
-                        case 2: { i64 v = 0; for (const auto delta : info.get_packed_sint64()) { v += delta; timestamps.push_back(v); } break; }
-                        case 3: { i64 v = 0; for (const auto delta : info.get_packed_sint64()) { v += delta; changesets.push_back(v); } break; }
-                        case 4: { int32_t v = 0; for (const auto delta : info.get_packed_sint32()) { v += delta; uids.push_back(v); } break; }
-                        case 5: { int32_t v = 0; for (const auto delta : info.get_packed_sint32()) { v += delta; user_sids.push_back(v); } break; }
-                        case 6: has_visible = true; for (const auto v : info.get_packed_bool()) { visibles.push_back(v ? 1 : 0); } break;
-                        default: info.skip();
+                    const auto tag = info.tag();
+                    if (tag < 1 || tag > 6) {
+                        info.skip();
+                        continue;
+                    }
+                    const Varints column{sv(info.get_view())};
+                    seen[tag - 1] = true;
+                    switch (tag) {
+                        case 1: versions = column; break;
+                        case 2: timestamps = column; break;
+                        case 3: changesets = column; break;
+                        case 4: uids = column; break;
+                        case 5: user_sids = column; break;
+                        default: visibles = column; has_visible = true;
                     }
                 }
-                // Every column has a value per node, or none.
-                const auto full = [n](std::size_t size) { return size == n; };
-                if (!full(versions.size()) || !full(timestamps.size()) || !full(changesets.size()) ||
-                    !full(uids.size()) || !full(user_sids.size()) || (has_visible && !full(visibles.size()))) {
+                if (!(seen[0] && seen[1] && seen[2] && seen[3] && seen[4]) && !ids.done()) {
                     throw std::runtime_error{"dense info columns of unexpected length"};
                 }
             }
-            if (lat_values.size() != n || lon_values.size() != n) {
-                throw std::runtime_error{"dense node columns of unexpected length"};
-            }
 
-            for (std::size_t i = 0; i < n; ++i) {
-                if (!keep[i]) {
+            i64 id = 0;
+            i64 lat = 0;
+            i64 lon = 0;
+            i64 timestamp = 0;
+            i64 changeset = 0;
+            int32_t uid = 0;
+            int32_t user_sid = 0;
+            while (!ids.done()) {
+                id += ids.next_sint();
+                lat += lats.next_sint();
+                lon += lons.next_sint();
+                int32_t version = 0;
+                bool visible = true;
+                if (has_info) {
+                    version = static_cast<int32_t>(versions.next());
+                    timestamp += timestamps.next_sint();
+                    changeset += changesets.next_sint();
+                    uid += static_cast<int32_t>(uids.next_sint());
+                    user_sid += static_cast<int32_t>(user_sids.next_sint());
+                    if (has_visible) {
+                        visible = visibles.next() != 0;
+                    }
+                }
+
+                // This node's tags; a node past the end of keys_vals has none.
+                bool keep = m_node_ref.get(id);
+                const Varints tags = kvs;
+                std::size_t values = 0;
+                while (!kvs.done()) {
+                    const auto k = static_cast<uint32_t>(kvs.next());
+                    if (k == 0) {
+                        break;
+                    }
+                    if (kvs.done()) {
+                        throw std::runtime_error{"bad keys_vals"};
+                    }
+                    const auto v = static_cast<uint32_t>(kvs.next());
+                    if (k >= km.size() || v >= vm.size()) {
+                        throw std::runtime_error{"string index out of range"};
+                    }
+                    keep = keep || (km[k] & vm[v] & type_mask) != 0;
+                    values += 2;
+                }
+                if (!keep) {
                     continue;
                 }
+
                 prepare(out, t_node, block, has_info, has_visible, has_kv, result, w, level);
-                out.ids.push_back(id_values[i]);
-                out.lats.push_back(lat_values[i]);
-                out.lons.push_back(lon_values[i]);
+                out.ids.push_back(id);
+                out.lats.push_back(lat);
+                out.lons.push_back(lon);
                 if (has_kv) {
-                    for (std::size_t j = kv_start[i]; j < kv_start[i + 1]; ++j) {
-                        out.kv.push_back(static_cast<int32_t>(smap(out, kv_values[j])));
+                    Varints t = tags;
+                    for (std::size_t j = 0; j < values; ++j) {
+                        out.kv.push_back(static_cast<int32_t>(smap(out, static_cast<uint32_t>(t.next()))));
                     }
                     out.kv.push_back(0);
                 }
                 if (has_info) {
-                    out.versions.push_back(versions[i]);
-                    out.timestamps.push_back(timestamps[i]);
-                    out.changesets.push_back(changesets[i]);
-                    out.uids.push_back(uids[i]);
-                    out.user_sids.push_back(static_cast<int32_t>(smap(out, static_cast<uint32_t>(user_sids[i]))));
+                    out.versions.push_back(version);
+                    out.timestamps.push_back(timestamp);
+                    out.changesets.push_back(changeset);
+                    out.uids.push_back(uid);
+                    out.user_sids.push_back(static_cast<int32_t>(smap(out, static_cast<uint32_t>(user_sid))));
                     if (has_visible) {
-                        out.visibles.push_back(visibles[i] != 0);
+                        out.visibles.push_back(visible);
                     }
                 }
-                out.bytes += 24 + (kv_start[i + 1] - kv_start[i]) * 2;
+                out.bytes += 24 + values * 2;
                 ++out.count;
+            }
+            if (!lats.done() || !lons.done() ||
+                (has_info && (!versions.done() || !timestamps.done() || !changesets.done() || !uids.done() ||
+                              !user_sids.done() || (has_visible && !visibles.done())))) {
+                throw std::runtime_error{"dense node columns of unexpected length"};
             }
         }
     }
