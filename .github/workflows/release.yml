@@ -1,7 +1,7 @@
 name: Release
 
-# Push a tag like v1.0.0 to publish static Linux binaries for x86_64 and
-# aarch64 as a GitHub release.
+# Push a tag like v1.0.0 to publish static Linux binaries for x86 and ARM
+# (tag-filter-x86, tag-filter-arm) as a GitHub release.
 on:
   push:
     tags: ["v*"]
@@ -21,8 +21,10 @@ jobs:
         include:
           - runner: ubuntu-24.04
             arch: x86_64
+            name: x86
           - runner: ubuntu-24.04-arm
             arch: aarch64
+            name: arm
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -38,11 +40,11 @@ jobs:
           cmake --build build
           strip build/tag-filter
           file build/tag-filter | grep -q "statically linked"
-          cp build/tag-filter tag-filter-linux-${{ matrix.arch }}
+          cp build/tag-filter tag-filter-${{ matrix.name }}
       - uses: actions/upload-artifact@v4
         with:
-          name: tag-filter-linux-${{ matrix.arch }}
-          path: tag-filter-linux-${{ matrix.arch }}
+          name: tag-filter-${{ matrix.name }}
+          path: tag-filter-${{ matrix.name }}
 
   release:
     needs: build
@@ -56,5 +58,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "$TAG" tag-filter-linux-* --repo "$GITHUB_REPOSITORY" \
+          gh release create "$TAG" tag-filter-x86 tag-filter-arm --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "$TAG" --generate-notes
