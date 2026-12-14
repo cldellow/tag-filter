@@ -1,15 +1,18 @@
 name: Release
 
-# Push a tag like v1.0.0 to publish static Linux binaries for x86 and ARM
-# (tag-filter-x86, tag-filter-arm) as a GitHub release.
+# Every push to main republishes static Linux binaries for x86 and ARM as
+# the "latest" release:
+#
+#   curl -fLo tag-filter https://github.com/cldellow/tag-filter/releases/latest/download/tag-filter-x86
+#
+# (tag-filter-arm for ARM). Pull requests that change this file build both
+# without publishing.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+  pull_request:
+    paths: [.github/workflows/release.yml]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to release (made at the current commit if it doesn't exist)"
-        required: true
 
 permissions:
   contents: write
@@ -48,6 +51,7 @@ jobs:
 
   release:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -56,7 +60,8 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "$TAG" tag-filter-x86 tag-filter-arm --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          gh release delete latest --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create latest tag-filter-x86 tag-filter-arm --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "tag-filter (static Linux x86 and ARM)" \
+            --notes "Built from $GITHUB_SHA. Download: curl -fLo tag-filter https://github.com/cldellow/tag-filter/releases/latest/download/tag-filter-x86 && chmod +x tag-filter (tag-filter-arm for ARM)."
