@@ -1,0 +1,60 @@
+name: Release
+
+# Push a tag like v1.0.0 to publish static Linux binaries for x86_64 and
+# aarch64 as a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (made at the current commit if it doesn't exist)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq cmake ninja-build libprotozero-dev libdeflate-dev
+      - name: Build (static)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_FLAGS=-Werror \
+            -DLIBDEFLATE_LIBRARY=/usr/lib/${{ matrix.arch }}-linux-gnu/libdeflate.a \
+            -DCMAKE_EXE_LINKER_FLAGS=-static
+          cmake --build build
+          strip build/tag-filter
+          file build/tag-filter | grep -q "statically linked"
+          cp build/tag-filter tag-filter-linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tag-filter-linux-${{ matrix.arch }}
+          path: tag-filter-linux-${{ matrix.arch }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" tag-filter-linux-* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$TAG" --generate-notes
