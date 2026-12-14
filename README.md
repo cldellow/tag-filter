@@ -27,7 +27,17 @@ Input file, then filters, then `-o` for the output:
 
 There's no `-O`: it overwrites the output file.
 
-**Compared with osmium.** On Canada (6.5 GB) with the filter above plus a few more terms: tag-filter 18 s and 0.7 GB of memory; the patched osmium 31 s and 2.3 GB; stock osmium 1.19.1 160 s and 2.3 GB (4 cores). The outputs held the same 14,380,481 objects.
+# Compared with osmium
+
+On Canada (6.5 GB) with a filter like the above, on 4 cores:
+
+| | Time | Memory |
+|---|---|---|
+| tag-filter | 18 s | 0.7 GB |
+| patched osmium | 31 s | 2.3 GB |
+| stock osmium 1.19.1 | 160 s | 2.3 GB |
+
+The outputs held the same 14,380,481 objects.
 
 # How to build
 
